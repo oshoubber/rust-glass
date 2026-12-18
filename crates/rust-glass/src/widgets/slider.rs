@@ -12,7 +12,7 @@ use crate::material::Corner;
 use crate::text::{TextStyle, Weight};
 use crate::ui::{Ui, Widget};
 use crate::widgets::text_edit::TextEdit;
-use crate::widgets::thumb::{load_thumb, store_thumb, thumb_glass, thumb_rect};
+use crate::widgets::thumb::{load_thumb, store_thumb, thumb_glass};
 
 #[derive(Default, Clone)]
 struct NumberEdit(String);
@@ -172,14 +172,14 @@ impl Widget for Slider<'_> {
         if r.hovered || r.held {
             ui.ctx.cursor = Cursor::Grab;
         }
-        let hover = ui.ctx.animate_bool(id.with("hover"), r.hovered && !r.held, Tuning::SNAP);
+        // Lift blends from the hovered size into the full lens. Keeping hover
+        // active through a press avoids a second size pulse on release.
+        let hover = ui.ctx.animate_bool(id.with("hover"), r.hovered || r.held, Tuning::SNAP);
+        let rest = if ui.ctx.theme.reduce_motion { rest } else { rest * (1.0 + 0.06 * hover) };
         let target = to_x(*self.value);
         let follow = if r.held { Tuning::new(0.085, 1.0) } else { Tuning::new(0.24, 1.0) };
-        let mut f = d.step(ui.ctx, target, follow, r.held, rest, lifted);
+        let f = d.step(ui.ctx, target, follow, r.held, rest, lifted);
         store_thumb(ui.ctx, id, d);
-        if !ui.ctx.theme.reduce_motion {
-            f.size = f.size * (1.0 + 0.06 * hover);
-        }
         let px = ox + d.pos.value.clamp(inset, w - inset);
 
         let cy = r.rect.center().y;
@@ -187,8 +187,11 @@ impl Widget for Slider<'_> {
         let track_c = self.track.unwrap_or(ui.surface.strong_fill_color());
         let knob = self.knob.unwrap_or(ui.surface.thumb_color());
         let track = Rect::from_center_size(r.rect.center(), vec2(w, track_h));
-        let thumb = thumb_rect(ui.ctx, vec2(px, cy), &f);
-        ui.ctx.restrict_hit(id, Rect::from_center_size(thumb.center(), hit));
+        // The lift spring can be at rest while hover is still changing.
+        // Rounding the edges independently shifts both the lens and its target.
+        let center = vec2(px, cy);
+        let thumb = Rect::from_center_size(center, f.size);
+        ui.ctx.restrict_hit(id, Rect::from_center_size(center, hit));
         let knob = knob.lerp(accent, 0.18 * hover);
         let glass = thumb_glass(ui.ctx, thumb, &f, knob, k);
         let step = self.step;
@@ -378,5 +381,67 @@ impl Ui<'_> {
     /// Adds a slider for `value` within `range`.
     pub fn slider(&mut self, value: &mut f32, range: RangeInclusive<f32>) -> Response {
         self.add(Slider::new(value, range))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::Event;
+    use crate::prelude::{Context, region};
+    use crate::{Vec2, rect};
+
+    // Inspect the geometry sent to the glass shader, including any pixel rounding.
+    fn frame(ctx: &mut Context, scale: f32, point: Vec2) -> (Vec2, f32) {
+        let time = ctx.time + 1.0 / 240.0;
+        ctx.begin_frame(vec2(400., 120.), scale, time, &[Event::PointerMoved(point)]);
+        let mut value = 0.5;
+        region(ctx, "slider", rect(10., 10., 300., 80.), |ui| {
+            ui.slider(&mut value, 0.0..=1.0);
+        });
+        ctx.end_frame();
+        let shape = ctx.paint.data.gshapes[0];
+        (vec2(shape.center[0], shape.center[1]), shape.half[0] * 2.)
+    }
+
+    #[test]
+    fn hover_is_centered_and_continuous_through_reversal() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let mut ctx = Context::new();
+            let outside = vec2(60., 31.);
+            let (center, rest) = frame(&mut ctx, scale, outside);
+            let inside = center / scale + vec2(21.9, 0.);
+            let mut last = rest;
+            // Reverse while entering, then complete a full enter and exit.
+            for (point, count) in [(inside, 12), (outside, 8), (inside, 100), (outside, 100)] {
+                for i in 0..count {
+                    let (at, width) = frame(&mut ctx, scale, point);
+                    assert!((at - center).length() < 0.001, "center moved at {scale}x: {center:?} -> {at:?}");
+                    if count == 12 {
+                        assert!(width > last, "repeated hover pose on frame {i} at {scale}x");
+                    }
+                    assert!((width - last).abs() < 0.2 * scale);
+                    last = width;
+                }
+                if count == 100 {
+                    assert!(!ctx.wants_repaint());
+                    if point == inside {
+                        assert!(last > rest);
+                    }
+                }
+            }
+            assert_eq!(last, rest);
+        }
+    }
+
+    #[test]
+    fn reduced_motion_keeps_hover_geometry_still() {
+        let mut ctx = Context::new();
+        ctx.theme.reduce_motion = true;
+        let idle = frame(&mut ctx, 1.25, Vec2::ZERO);
+        for _ in 0..100 {
+            assert_eq!(frame(&mut ctx, 1.25, vec2(160., 31.)), idle);
+        }
+        assert!(!ctx.wants_repaint());
     }
 }
