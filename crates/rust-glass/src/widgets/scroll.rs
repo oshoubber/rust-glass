@@ -10,9 +10,8 @@ use crate::geometry::{Rect, Vec2, vec2};
 use crate::material::Corner;
 use crate::paint::Feather;
 use crate::ui::Ui;
-use crate::widgets::press::rubber_band;
 
-/// Scrolling with smooth wheel steps, elastic ends and overlay scroll bars.
+/// Scrolling with smooth wheel steps, firm ends and overlay scroll bars.
 /// Vertical by default; [`Self::horizontal`] lays the content out in a row
 /// and [`Self::both`] scrolls on two axes. `fade` dissolves content at the
 /// edges, which keeps floating glass legible without a solid bar behind it.
@@ -37,6 +36,26 @@ struct Axis {
     target: f32,
     content: f32,
     grab: f32,
+}
+
+impl Axis {
+    /// Discard outstanding travel on reversal. Direct devices already supply
+    /// their own easing, so applying the wheel spring would add a second lag.
+    fn advance(&mut self, delta: f32, max: f32, direct: bool, dt: f32) -> bool {
+        if !(0.0..=max).contains(&self.offset.value) {
+            self.offset.set(self.offset.value.clamp(0.0, max));
+        }
+        if delta != 0.0 && (direct || (self.target - self.offset.value) * delta < 0.0) {
+            self.target = self.offset.value;
+            self.offset.set(self.target);
+        }
+        self.target = (self.target + delta).clamp(0.0, max);
+        if direct {
+            self.offset.set(self.target);
+            return false;
+        }
+        self.offset.step_within(self.target, Tuning::new(0.17, 1.0), dt, POINTS)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -182,7 +201,6 @@ impl ScrollArea {
         let max = [0, 1].map(|a| (s.axes[a].content - size[a]).max(0.0));
         let wheel = ui.ctx.scroll_area_axes(id, view.intersect(ui.clip), ui.layer, self.x, self.y);
         let wheel = [wheel.x, wheel.y];
-        let limit = if ui.ctx.theme.reduce_motion { 0.5 } else { 46.0 };
         let mut shown = [0.0; 2];
         for a in 0..2 {
             let ax = &mut s.axes[a];
@@ -190,25 +208,18 @@ impl ScrollArea {
                 *ax = Axis::default();
                 continue;
             }
-            if wheel[a] != 0.0 {
-                ax.target -= wheel[a];
-                s.last_move = ui.ctx.time;
-                ui.ctx.add_scroll_energy(wheel[a] * 0.004);
-            }
-            // Past the ends the target is pulled back, so it gives and returns.
-            let over = ax.target - ax.target.clamp(0.0, max[a]);
-            if over != 0.0 {
-                ax.target = ax.target.clamp(0.0, max[a]) + rubber_band(over, limit);
-                let back = (-dt * 11.0).exp();
-                let o = ax.target - ax.target.clamp(0.0, max[a]);
-                ax.target = ax.target.clamp(0.0, max[a]) + if o.abs() < 0.4 { 0.0 } else { o * back };
+            let direct = ui.ctx.theme.reduce_motion || ui.ctx.input.direct_scroll[a];
+            let before = ax.offset.value;
+            if ax.advance(-wheel[a], max[a], direct, dt) {
                 ui.ctx.request_repaint();
             }
-            if ax.offset.step_within(ax.target, Tuning::new(0.17, 1.0), dt, POINTS) {
+            if ax.offset.value != before {
                 s.last_move = ui.ctx.time;
-                ui.ctx.request_repaint();
+                if wheel[a] != 0.0 && !ui.ctx.theme.reduce_motion {
+                    ui.ctx.add_scroll_energy(wheel[a] * 0.004);
+                }
             }
-            shown[a] = (ax.offset.value * ui.ctx.pixels_per_point).round() / ui.ctx.pixels_per_point;
+            shown[a] = ax.offset.value;
         }
         let off = [s.axes[0].offset.value, s.axes[1].offset.value];
 
@@ -266,7 +277,8 @@ impl ScrollArea {
                     0.0
                 };
                 if on[a] && shift != 0.0 {
-                    s.axes[a].target = (s.axes[a].target + shift).clamp(0.0, max[a]);
+                    s.axes[a].target = (off[a] + shift).clamp(0.0, max[a]);
+                    s.axes[a].offset.set(off[a]);
                     s.last_move = ui.ctx.time;
                     ui.ctx.request_repaint();
                 }
@@ -300,8 +312,6 @@ impl ScrollArea {
                 continue;
             }
             let len = (size[a] / ax.content * track).clamp(28.0f32.min(track), track);
-            let over = (off[a] - off[a].clamp(0.0, max[a])).abs();
-            let len = (len - over * 0.6).max(12.0);
             let start = t0 + (track - len) * (off[a] / max[a]).clamp(0.0, 1.0);
             let reach = 10.0 + self.bar_inset;
             let hit = if a == 1 {
@@ -314,12 +324,16 @@ impl ScrollArea {
             if r.pressed {
                 ax.grab = p0 - start;
             }
-            if r.held
-                && let Some(p) = r.pointer
+            if (r.held || r.released)
+                && let Some(p) = ui.ctx.input.release_position.or(r.pointer)
             {
                 let p = if a == 1 { p.y } else { p.x };
-                ax.target = ((p - ax.grab - t0) / (track - len).max(1.0)).clamp(0.0, 1.0) * max[a];
-                ax.offset.set(ax.target);
+                let next = ((p - ax.grab - t0) / (track - len).max(1.0)).clamp(0.0, 1.0) * max[a];
+                if ax.offset.value != next {
+                    ui.ctx.request_repaint();
+                }
+                ax.target = next;
+                ax.offset.set(next);
             }
             engaged |= r.hovered || r.held;
             bars.push((a, r.id, r.hovered || r.held, start, len));
@@ -373,6 +387,32 @@ mod tests {
     use crate::context::Context;
     use crate::geometry::rect;
     use crate::widgets::panel::region;
+
+    #[test]
+    fn wheel_reverses_on_first_frame_and_direct_input_cancels_travel() {
+        for hz in [60, 120, 240] {
+            let dt = 1.0 / hz as f32;
+            let mut axis = Axis::default();
+            axis.advance(0., 160., false, dt);
+            axis.advance(56., 160., false, dt);
+            let first = axis.offset.value;
+            assert!(first > 0. && first < 56.);
+            axis.advance(-56., 160., false, dt);
+            assert!(axis.offset.value < first);
+            axis.advance(120., 160., false, dt);
+            let before = axis.offset.value;
+            assert!(!axis.advance(0.25, 160., true, dt));
+            assert_eq!(axis.offset.value, before + 0.25);
+            for _ in 0..hz {
+                axis.advance(56., 160., false, dt);
+            }
+            assert_eq!(axis.offset.value, 160.);
+            assert!(!axis.advance(56., 160., false, dt));
+            assert_eq!(axis.offset.velocity, 0.);
+            assert!(!axis.advance(-500., 160., true, dt));
+            assert_eq!(axis.offset.value, 0.);
+        }
+    }
 
     #[test]
     fn an_area_shorter_than_its_bar_does_not_panic() {

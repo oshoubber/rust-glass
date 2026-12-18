@@ -57,6 +57,8 @@ pub enum Event {
     SecondaryDown,
     /// The wheel or touchpad scrolled by this many points.
     Scroll(Vec2),
+    /// Direct, high-resolution motion already smoothed by the device.
+    ScrollPixels(Vec2),
     /// A key was pressed.
     Key(Key),
     /// Text was typed.
@@ -106,6 +108,9 @@ pub struct Input {
     pub press_origin: Vec2,
     /// Wheel movement this frame. Shift turns vertical movement sideways.
     pub scroll: Vec2,
+    pub(crate) direct_scroll: [bool; 2],
+    pub(crate) release_position: Option<Vec2>,
+    pub(crate) scroll_position: Option<Vec2>,
     /// Keys pressed this frame. Widgets remove the ones they handle with
     /// [`Input::take_key`].
     pub keys: Vec<(Key, Modifiers)>,
@@ -136,6 +141,11 @@ impl Input {
         self.secondary_clicked = false;
         self.double_clicked = false;
         self.scroll = Vec2::ZERO;
+        self.direct_scroll = [false; 2];
+        self.scroll_position = None;
+        if !self.deferred_up {
+            self.release_position = None;
+        }
         self.keys.clear();
         self.text.clear();
         if std::mem::take(&mut self.deferred_up) {
@@ -165,6 +175,7 @@ impl Input {
                     self.press_origin = p;
                 }
                 Event::PointerUp => {
+                    self.release_position = self.pointer;
                     if self.pressed {
                         self.deferred_up = true;
                     } else {
@@ -173,7 +184,14 @@ impl Input {
                     }
                 }
                 Event::SecondaryDown => self.secondary_clicked = true,
-                Event::Scroll(d) => self.scroll += *d,
+                Event::Scroll(d) | Event::ScrollPixels(d) => {
+                    self.scroll_position = self.pointer;
+                    self.scroll += *d;
+                    if matches!(e, Event::ScrollPixels(_)) {
+                        self.direct_scroll[0] |= d.x != 0.0;
+                        self.direct_scroll[1] |= d.y != 0.0;
+                    }
+                }
                 Event::Key(k) => self.keys.push((*k, self.modifiers)),
                 Event::Text(t) => self.text.push_str(t),
                 Event::Paste(t) => self.text.push_str(t),
@@ -194,6 +212,7 @@ impl Input {
         // Shift turns a mouse wheel sideways.
         if self.modifiers.shift && self.scroll.x == 0.0 {
             self.scroll = vec2(self.scroll.y, 0.0);
+            self.direct_scroll.swap(0, 1);
         }
     }
 

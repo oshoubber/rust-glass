@@ -117,6 +117,81 @@ fn disabled_button_does_nothing() {
 }
 
 #[test]
+fn thumb_only_hover_grab_and_coalesced_release() {
+    let mut rig = Rig::new();
+    let value = Cell::new(1.0);
+    let hovered = Cell::new(false);
+    let mut draw = |ctx: &mut Context| {
+        page(ctx, |ui| {
+            let mut v = value.get();
+            let r = ui.add(Slider::new(&mut v, 0.0..=1.0).width(300.0));
+            hovered.set(r.hovered);
+            value.set(v);
+        })
+    };
+    rig.idle(3, &mut draw);
+    rig.click(vec2(200., 70.), &mut draw);
+    assert!(!hovered.get());
+    assert_eq!(value.get(), 1.0);
+    // Outside the visible capsule but inside its expanded target.
+    let edge = vec2(300., 86.);
+    rig.frame(&[Event::PointerMoved(edge)], &mut draw);
+    assert!(hovered.get());
+    rig.frame(&[Event::PointerDown], &mut draw);
+    assert_eq!(value.get(), 1.0);
+    rig.frame(&[Event::PointerMoved(vec2(275., 86.))], &mut draw);
+    assert!((value.get() - (1. - 25. / 241.6)).abs() < 0.001);
+    rig.frame(
+        &[Event::PointerMoved(vec2(-40., 300.)), Event::PointerUp, Event::PointerMoved(edge)],
+        &mut draw,
+    );
+    assert_eq!(value.get(), 0.0);
+    rig.idle(90, &mut draw);
+    rig.frame(
+        &[
+            Event::PointerMoved(vec2(80., 70.)),
+            Event::PointerDown,
+            Event::PointerMoved(vec2(600., 300.)),
+            Event::PointerUp,
+        ],
+        &mut draw,
+    );
+    rig.idle(90, &mut draw);
+    assert_eq!(value.get(), 1.);
+    assert!(!hovered.get());
+    assert!(!rig.ctx.wants_repaint());
+}
+
+#[test]
+fn slider_keyboard_number_commit_cancel_and_focus() {
+    let mut rig = Rig::new();
+    let value = Cell::new(0.5);
+    let mut draw = |ctx: &mut Context| {
+        page(ctx, |ui| {
+            let mut v = value.get();
+            ui.add(Slider::new(&mut v, 0.0..=1.0).step(0.1));
+            value.set(v);
+        })
+    };
+    rig.idle(2, &mut draw);
+    rig.frame(&[Event::Key(Key::Tab)], &mut draw);
+    for (text, key, expected) in
+        [("0.9", Key::Escape, 0.5), ("NaN", Key::Enter, 0.5), ("0.82", Key::Enter, 0.8)]
+    {
+        rig.frame(&[Event::Key(Key::Enter)], &mut draw);
+        rig.frame(&[Event::Text(text.into())], &mut draw);
+        rig.frame(&[Event::Key(key)], &mut draw);
+        assert!((value.get() - expected).abs() < 0.0001);
+    }
+    rig.frame(&[Event::Key(Key::Right)], &mut draw);
+    assert!((value.get() - 0.9).abs() < 0.0001);
+    rig.frame(&[Event::Key(Key::End)], &mut draw);
+    assert_eq!(value.get(), 1.);
+    rig.idle(100, &mut draw);
+    assert!(!rig.ctx.wants_repaint());
+}
+
+#[test]
 fn slider_drags_to_both_ends_and_clamps() {
     let mut rig = Rig::new();
     let mut v = 0.5;

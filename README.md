@@ -1,4 +1,6 @@
-# rust-glass
+# rust-glass for Windows
+
+This fork of [MasterKPG/rust-glass](https://github.com/MasterKPG/rust-glass) builds on v0.4.0. It keeps the native Rust renderer and adds passive pointer filtering, thumb-only sliders with numeric entry, precise scrolling, and a saved Clear–Matte finish in the showcase. See [the fork guide](FORK.md) for integration, dependency decisions and Windows tests. The original examples and preview images below illustrate the upstream design.
 
 A Rust UI framework that draws controls in the style of Apple's Liquid Glass on the GPU. Glass bends, blurs and tints whatever is behind it, including other glass. The API is immediate mode, like egui.
 
@@ -30,7 +32,7 @@ More pictures are in the [preview folder](https://github.com/MasterKPG/rust-glas
 - Scrolling on one or two axes, and lists of any length that only lay out the visible rows
 - Drag and drop, and lists that reorder by dragging
 - Text fields with undo, redo and input method support
-- Draws only when something changes, and only the part that changed. An idle window uses no CPU
+- Reuses unchanged regions and lets a settled window sleep while the pointer moves within one ordinary control
 - Large blurred glass draws its inside at half resolution, and a window lowers the quality of its glass by itself when the GPU cannot keep up
 
 Widgets: buttons, button groups, split button, slider, stepper, drag value, switch, checkbox, radio button, segmented control, tab bar, text fields, menus, combo box, context menu, color picker, progress bar, gauge, spinner, tooltip, toast, alert, modal, sheet, window, panel, navigation list, settings row, scroll area, drag source, drop zone, reorderable list, collapsing section, table, card, image and link.
@@ -40,10 +42,10 @@ Widgets: buttons, button groups, split button, slider, stepper, drag value, swit
 You need Rust 1.90 or newer and a GPU with Vulkan, DirectX 12 or Metal.
 
 ```bash
-cargo add rust-glass
+cargo add rust-glass --git https://github.com/oshoubber/rust-glass --branch main
 ```
 
-To try the version in development: `cargo add rust-glass --git https://github.com/MasterKPG/rust-glass --branch dev`.
+Commit the application's Cargo.lock to pin a tested revision. The crates.io package belongs to upstream.
 
 ## Example
 
@@ -85,9 +87,9 @@ The [guide](https://github.com/MasterKPG/rust-glass/blob/main/crates/rust-glass/
 The showcase has a page for every group of widgets and a lab to edit the glass material live.
 
 ```bash
-git clone https://github.com/MasterKPG/rust-glass
+git clone https://github.com/oshoubber/rust-glass
 cd rust-glass
-cargo run --release -p showcase
+cargo run --locked --release -p showcase
 ```
 
 Drop an image on the window to use it as the wallpaper. To render every page to PNG without a window and print timings, run `cargo run --release -p showcase -- --capture captures`. `--bench FILE` writes the frame budget of every page and of a set of interactions, and `--compare BASE HEAD` fails when HEAD is more than 15 percent worse than BASE.
@@ -102,17 +104,16 @@ Drop an image on the window to use it as the wallpaper. To render every page to 
 
 egui was the first choice as a base, but it paints everything in one pass, so a widget cannot see the widgets below it. That is why rust-glass is its own framework. A renderer that draws egui apps with glass widgets is planned, see the [roadmap](https://github.com/MasterKPG/rust-glass/blob/main/ROADMAP.md#egui-integration).
 
-## Performance
+## Upstream performance measurements
 
 On an Intel UHD integrated GPU (i5-1345U, Vulkan) at 1770 by 1170 pixels, a frame takes 0.2 to 0.4 ms of UI code and 3 to 6 ms on the GPU, depending on the page. The first frame shows about 0.3 seconds after start.
 
 ## Platforms
 
-- Windows: tested by hand on Vulkan and DirectX 12.
-- macOS (Metal) and Linux (Vulkan): every push runs the tests and renders every page in CI. The renders match Windows except for the text, which uses each platform's own font.
-- Screen readers: tested with Windows UI Automation. VoiceOver and Orca have not been tried yet.
+- Windows is the target of this fork. The renderer supports Vulkan and DirectX 12. AccessKit provides Windows UI Automation.
+- macOS and Linux retain build and capture jobs. The Unix AT-SPI adapter and Wayland client-side title text are disabled in this Windows-focused dependency graph. See [platform details](FORK.md#dependencies).
 
-The project is early. Plans are in [ROADMAP.md](https://github.com/MasterKPG/rust-glass/blob/main/ROADMAP.md). Contributions are not open.
+The [upstream roadmap](https://github.com/MasterKPG/rust-glass/blob/main/ROADMAP.md) describes the original project's plans.
 
 ## License
 

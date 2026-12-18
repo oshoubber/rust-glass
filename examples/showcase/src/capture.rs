@@ -83,8 +83,9 @@ impl Rig {
     /// Where the thumb of the marked slider sits at `value`, from 0 to 1.
     pub(crate) fn slider_point(&self, name: &str, value: f32) -> Vec2 {
         let rect = self.rect(name);
-        // The thumb is 37 points wide and travels inside the track.
-        vec2(rect.min.x + 18.5 + (rect.width() - 37.0) * value, rect.center().y)
+        // Match the lifted lens radius plus the slider's focus clearance.
+        let inset = 50.4 / 2.0 + 4.0;
+        vec2(rect.min.x + inset + (rect.width() - 2.0 * inset) * value, rect.center().y)
     }
 
     pub(crate) fn move_to(&mut self, at: Vec2) {

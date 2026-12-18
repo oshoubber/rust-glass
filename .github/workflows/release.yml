@@ -19,6 +19,8 @@ permissions: {}
 
 jobs:
   test:
+    # Upstream owns the crates.io name. Forks run checks in dev.yml only.
+    if: github.repository == 'MasterKPG/rust-glass'
     runs-on: windows-latest
     permissions:
       contents: read

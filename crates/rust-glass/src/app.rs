@@ -135,6 +135,9 @@ pub struct Options {
     /// Show the window once the first frame is ready. With `false` the app
     /// starts hidden and shows it with [`Context::show_window`].
     pub visible: bool,
+    /// Keep system chrome by default. Set to false when the application
+    /// supplies its own caption, drag regions and resize handling.
+    pub decorations: bool,
     /// Icon of the window and the task bar. Windows and X11 only.
     pub icon: Option<WindowIcon>,
     /// The title bar follows [`Theme::dark`](crate::Theme::dark): a dark
@@ -154,6 +157,7 @@ impl Default for Options {
             vsync: true,
             low_power: true,
             visible: true,
+            decorations: true,
             icon: None,
             title_bar_follows_theme: true,
             title_bar_colors: None,
@@ -250,6 +254,7 @@ struct Host<A: App> {
     peaks: Peaks,
     trace: Option<Trace>,
     window_dark: Option<bool>,
+    occluded: bool,
 }
 
 /// Opens a window and runs `app` until the window closes.
@@ -278,6 +283,7 @@ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
         peaks: Peaks::default(),
         trace: Trace::open(),
         window_dark: None,
+        occluded: false,
     };
     el.run_app(&mut host).map_err(|e| e.to_string())?;
     match host.error {
@@ -291,6 +297,7 @@ impl<A: App> Host<A> {
         let o = &self.options;
         let attrs = Window::default_attributes()
             .with_title(&o.title)
+            .with_decorations(o.decorations)
             .with_inner_size(LogicalSize::new(o.size.0, o.size.1))
             .with_min_inner_size(LogicalSize::new(o.min_size.0, o.min_size.1))
             // Shown after the first frame, so there is no flash.
@@ -334,10 +341,13 @@ impl<A: App> Host<A> {
         surface.configure(&gpu.device, &config);
         let renderer = Renderer::new(&gpu, format);
         log::info!("rendering on {}", gpu.describe());
+        if let Some(trace) = &mut self.trace {
+            let _ = writeln!(trace.out, "adapter={}", gpu.describe());
+        }
         Ok(Live { window, gpu, surface, config, renderer, cursor: Cursor::Default, access, ime: None })
     }
 
-    fn frame(&mut self) {
+    fn frame(&mut self, first: bool) {
         let Some(live) = &mut self.live else { return };
         let PhysicalSize { width, height } = live.window.inner_size();
         if width == 0 || height == 0 {
@@ -400,6 +410,16 @@ impl<A: App> Host<A> {
             live.renderer.remove_image(id);
         }
         live.renderer.upload_atlas(&mut self.ctx.text);
+
+        // Process background wakeups and commands even when the window cannot
+        // be seen. Resume animation on show, restore or exposure.
+        if self.occluded
+            || live.window.is_minimized() == Some(true)
+            || (!first && live.window.is_visible() == Some(false))
+        {
+            self.was_animating = false;
+            return;
+        }
 
         use wgpu::CurrentSurfaceTexture as C;
         let frame = match live.surface.get_current_texture() {
@@ -574,7 +594,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                 self.app.window_created(&l.window);
                 self.live = Some(l);
                 self.app.setup(&mut self.ctx);
-                self.frame();
+                self.frame(true);
                 if let Some(l) = &self.live
                     && self.options.visible
                 {
@@ -613,12 +633,20 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             }
             WindowEvent::RedrawRequested => {
                 self.redraw = false;
-                self.frame();
+                self.frame(false);
                 dirty = false;
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let p = position.to_logical::<f32>(ppp);
-                self.events.push(Event::PointerMoved(vec2(p.x, p.y)));
+                let p = vec2(p.x, p.y);
+                if self.events.is_empty() && !self.redraw && self.ctx.absorb_pointer_move(p) {
+                    dirty = false;
+                } else if let Some(Event::PointerMoved(last)) = self.events.last_mut() {
+                    // Only coalesce adjacent moves. Never cross a button or wheel event.
+                    *last = p;
+                } else {
+                    self.events.push(Event::PointerMoved(p));
+                }
             }
             WindowEvent::CursorLeft { .. } => self.events.push(Event::PointerLeft),
             WindowEvent::MouseInput { state, button, .. } => match (state, button) {
@@ -640,14 +668,13 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let d = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => vec2(x, y) * 56.0,
+                self.events.push(match delta {
+                    MouseScrollDelta::LineDelta(x, y) => Event::Scroll(vec2(x, y) * 56.0),
                     MouseScrollDelta::PixelDelta(p) => {
                         let p = p.to_logical::<f32>(ppp);
-                        vec2(p.x, p.y)
+                        Event::ScrollPixels(vec2(p.x, p.y))
                     }
-                };
-                self.events.push(Event::Scroll(d));
+                });
             }
             WindowEvent::ModifiersChanged(m) => {
                 let s = m.state();
@@ -688,7 +715,11 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             WindowEvent::Focused(f) => self.events.push(Event::Focus(f)),
             WindowEvent::DroppedFile(p) => self.app.file_dropped(&mut self.ctx, &p),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {}
-            WindowEvent::Occluded(false) | WindowEvent::ThemeChanged(_) => {}
+            WindowEvent::Occluded(hidden) => {
+                self.occluded = hidden;
+                dirty = !hidden;
+            }
+            WindowEvent::ThemeChanged(_) => {}
             _ => dirty = false,
         }
         self.redraw |= dirty;

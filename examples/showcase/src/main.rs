@@ -38,6 +38,9 @@ enum Appearance {
 }
 
 pub struct Showcase {
+    // Headless captures use deterministic defaults and never touch preferences.
+    finish_file: Option<std::path::PathBuf>,
+    finish_dirty: bool,
     pub page: Page,
     /// Index into [`art::WALLPAPERS`], or `art::WALLPAPERS.len()` for an
     /// image dropped on the window.
@@ -52,8 +55,21 @@ pub struct Showcase {
 }
 
 impl Showcase {
+    fn interactive() -> Self {
+        let mut app = Self::new();
+        let folder =
+            std::env::var_os("RUST_GLASS_SHOWCASE_DIR").map(std::path::PathBuf::from).or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(|p| std::path::PathBuf::from(p).join("RustGlassShowcase"))
+            });
+        app.finish_file = folder.map(|p| p.join("finish.txt"));
+        app
+    }
+
     fn new() -> Self {
         Self {
+            finish_file: None,
+            finish_dirty: false,
             page: Page::Player,
             wallpaper: 0,
             wallpaper_shown: None,
@@ -124,14 +140,18 @@ impl Showcase {
                 self.page = Page::ALL[index];
             }
             let footer =
-                Rect { min: vec2(ui.max_rect.min.x, ui.max_rect.max.y - 190.0), max: ui.max_rect.max };
+                Rect { min: vec2(ui.max_rect.min.x, ui.max_rect.max.y - 205.0), max: ui.max_rect.max };
             ui.in_rect("footer", footer, |ui| {
                 ui.spacing = 6.0;
                 ui.separator();
-                ui.caption("Glass: clear to tinted");
+                ui.caption("Glass finish   ·   Clear – Matte");
                 let mut tint = ui.ctx.theme.glass_tint;
-                if ui.slider(&mut tint, 0.0..=1.0).changed() {
+                let finish = ui.slider(&mut tint, 0.0..=1.0);
+                ui.ctx.access_label(finish.id, "Glass finish, clear to matte");
+                if finish.changed() {
                     ui.ctx.theme.glass_tint = tint;
+                    self.finish_dirty = true;
+                    ui.ctx.request_repaint();
                 }
                 ui.caption("Appearance");
                 let width = ui.available_width();
@@ -149,6 +169,13 @@ impl Showcase {
 
 impl App for Showcase {
     fn setup(&mut self, ctx: &mut Context) {
+        if let Some(path) = &self.finish_file
+            && let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(value) = text.trim().parse::<f32>()
+            && (0.0..=1.0).contains(&value)
+        {
+            ctx.theme.glass_tint = value;
+        }
         self.covers = (0..12).map(|i| ctx.add_image(280, 280, art::cover(i, 280))).collect();
     }
 
@@ -160,6 +187,26 @@ impl App for Showcase {
         let page = Rect { min: vec2(sidebar.max.x + MARGIN, 0.0), max: screen.max };
         pages::show(self, ctx, info, page);
         self.sidebar(ctx, sidebar);
+    }
+
+    fn close_requested(&mut self, ctx: &mut Context) -> bool {
+        if self.finish_dirty
+            && let Some(path) = &self.finish_file
+            && let Some(parent) = path.parent()
+        {
+            let result = std::fs::create_dir_all(parent)
+                .and_then(|()| std::fs::write(path, ctx.theme.glass_tint.to_string()));
+            if let Err(e) = result {
+                self.finish_dirty = false;
+                ctx.toast(
+                    Some(Icon::Warning),
+                    format!("Cannot save glass finish ({e}). Close again to exit."),
+                );
+                ctx.request_repaint();
+                return false;
+            }
+        }
+        true
     }
 
     fn file_dropped(&mut self, ctx: &mut Context, path: &std::path::Path) {
@@ -233,7 +280,7 @@ fn main() {
         (_, _, Some(dir)) => capture::motion(&dir),
         _ => run(
             Options { title: "rust-glass showcase".into(), size: (1180.0, 800.0), ..Default::default() },
-            Showcase::new(),
+            Showcase::interactive(),
         ),
     };
     if let Err(e) = result {

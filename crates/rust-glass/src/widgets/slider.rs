@@ -6,15 +6,19 @@ use crate::accessibility::{Action, Role};
 use crate::animation::Tuning;
 use crate::color::Color;
 use crate::context::{Cursor, Response, Sense};
-use crate::geometry::{Rect, smoothstep, vec2};
+use crate::geometry::{Rect, vec2};
 use crate::input::Key;
 use crate::material::Corner;
 use crate::text::{TextStyle, Weight};
 use crate::ui::{Ui, Widget};
-use crate::widgets::press::rubber_band;
+use crate::widgets::text_edit::TextEdit;
 use crate::widgets::thumb::{load_thumb, store_thumb, thumb_glass, thumb_rect};
 
-/// Slider with a droplet thumb. While held the thumb is a clear lens, so the
+#[derive(Default, Clone)]
+struct NumberEdit(String);
+
+/// Slider with a droplet thumb. Double-click the thumb or press Enter
+/// while focused for numeric entry. While held the thumb is a clear lens, so the
 /// end of the filled track stays visible under the finger.
 pub struct Slider<'a> {
     value: &'a mut f32,
@@ -34,7 +38,7 @@ impl<'a> Slider<'a> {
     }
     /// Snap to multiples of `s`.
     pub fn step(mut self, s: f32) -> Self {
-        self.step = Some(s);
+        self.step = (s.is_finite() && s > 0.0).then_some(s);
         self
     }
     /// Sets the width. The default is the width left, at most 420.
@@ -66,76 +70,117 @@ impl<'a> Slider<'a> {
 
 impl Widget for Slider<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let k = self.scale;
+        let k = self.scale.clamp(0.1, 10.0);
         let rest = vec2(37.0, 24.0) * k;
         let lifted = vec2(50.4, 34.6) * k;
         let track_h = 7.2 * k;
-        let w = self.width.unwrap_or_else(|| ui.available_width().clamp(80.0, 420.0));
-        let h = (rest.y + 8.0 * k).max(ui.ctx.theme.control_height.min(32.0));
-        let mut r = ui.allocate_response(vec2(w, h), Sense::Drag);
-        ui.ctx.focusable(r.id);
+        let hit = (rest + vec2(7.0, 14.0)).max(vec2(44.0, 38.0));
+        let inset = (hit.x * 0.5).max(lifted.x * 0.5 + 4.0);
+        let w = self.width.unwrap_or_else(|| ui.available_width().clamp(80.0, 420.0)).max(2.0 * inset + 1.0);
+        let h = hit.y.max(lifted.y + 8.0).max(ui.ctx.theme.control_height);
         let (lo, hi) = (*self.range.start(), *self.range.end());
         let span = (hi - lo).max(1e-6);
-        let mut d = load_thumb(ui.ctx, r.id);
-        // The thumb travels inside the track. All x values are relative to it.
+        let snap = |v: f32| {
+            let v = v.clamp(lo, hi);
+            if let Some(s) = self.step
+                && v > lo
+                && v < hi
+            {
+                return (lo + ((v - lo) / s).round() * s).clamp(lo, hi);
+            }
+            v
+        };
+        let before = *self.value;
+        let id = ui.peek_id();
+        if !ui.ctx.is_hidden()
+            && let Some(mut edit) = ui.ctx.try_get::<Option<NumberEdit>>(id).flatten()
+        {
+            if ui.enabled && ui.ctx.focus == Some(id) {
+                let commit = ui.ctx.input.key(Key::Enter) && ui.ctx.input.preedit.is_none();
+                let hint = before.to_string();
+                let old_height = std::mem::replace(&mut ui.ctx.theme.control_height, h);
+                let mut r = ui.add(TextEdit::new(&mut edit.0).hint(&hint).width(w));
+                ui.ctx.theme.control_height = old_height;
+                if commit
+                    && let Ok(value) = edit.0.trim().parse::<f32>()
+                    && value.is_finite()
+                {
+                    *self.value = snap(value);
+                }
+                if !r.focused {
+                    ui.ctx.set_focus(Some(id));
+                    ui.ctx.request_repaint();
+                }
+                ui.ctx.set(id, r.focused.then_some(edit));
+                r.changed = before != *self.value;
+                return r;
+            }
+            ui.ctx.set(id, None::<NumberEdit>);
+        }
+        let mut r = ui.allocate_response(vec2(w, h), Sense::Drag);
+        if ui.enabled {
+            ui.ctx.focusable(id);
+        }
+        let mut d = load_thumb(ui.ctx, id);
         let ox = r.rect.min.x;
-        let x0 = rest.x * 0.5;
-        let x1 = r.rect.width() - rest.x * 0.5;
-        let to_x = |v: f32| x0 + (x1 - x0) * ((v - lo) / span).clamp(0.0, 1.0);
-
-        // Grabbing the thumb keeps the offset to the pointer.
+        let travel = w - 2.0 * inset;
+        let to_x = |v: f32| inset + travel * ((v - lo) / span).clamp(0.0, 1.0);
         #[derive(Clone, Copy, Default)]
         struct Grab(f32);
-        let mut grab: Grab = ui.ctx.get(r.id);
-        let mut over = 0.0;
-        let before = *self.value;
-        if let Some(p) = r.pointer
-            && r.held
+        if ui.enabled && (r.double_clicked || (r.focused && ui.ctx.input.take_key(Key::Enter))) {
+            ui.ctx.set(id, Some(NumberEdit::default()));
+            ui.ctx.set_focus(Some(id));
+            ui.ctx.request_repaint();
+        } else if ui.enabled
+            && (r.held || r.released)
+            && let Some(p) = ui.ctx.input.release_position.or(r.pointer)
         {
             if r.pressed {
-                let at = d.pos.value + ox;
-                grab = Grab(if (p.x - at).abs() < lifted.x * 0.6 { p.x - at } else { 0.0 });
+                ui.ctx.set(id, Grab(ui.ctx.input.press_origin.x - ox - to_x(before)));
             }
+            let grab: Grab = ui.ctx.get(id);
             let x = p.x - ox - grab.0;
-            over = rubber_band(x - x.clamp(x0, x1), 10.0 * k);
-            let mut v = lo + span * ((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
-            if let Some(s) = self.step {
-                v = (lo + ((v - lo) / s).round() * s).clamp(lo, hi);
+            if p.x != ui.ctx.input.press_origin.x || !r.pressed {
+                *self.value = snap(lo + span * ((x - inset) / travel).clamp(0.0, 1.0));
             }
-            *self.value = v;
         }
-        ui.ctx.set(r.id, grab);
-        if r.focused {
+        if ui.enabled && r.focused {
             let s = self.step.unwrap_or(span / 40.0);
             if ui.ctx.input.take_key(Key::Right) || ui.ctx.input.take_key(Key::Up) {
-                *self.value = (*self.value + s).min(hi);
+                *self.value = snap(*self.value + s);
             }
             if ui.ctx.input.take_key(Key::Left) || ui.ctx.input.take_key(Key::Down) {
-                *self.value = (*self.value - s).max(lo);
+                *self.value = snap(*self.value - s);
+            }
+            if ui.ctx.input.take_key(Key::Home) {
+                *self.value = lo;
+            }
+            if ui.ctx.input.take_key(Key::End) {
+                *self.value = hi;
             }
         }
-        if let Some(v) = ui.ctx.take_access_number(r.id) {
-            *self.value = (v as f32).clamp(lo, hi);
+        if ui.enabled
+            && let Some(v) = ui.ctx.take_access_number(id)
+            && v.is_finite()
+        {
+            *self.value = snap(v as f32);
         }
-        if let Some(n) = ui.access(r.id, Role::Slider, r.rect) {
+        if let Some(n) = ui.access(id, Role::Slider, r.rect) {
             n.numeric(*self.value as f64, lo as f64, hi as f64, self.step.map(|s| s as f64));
         }
         r.changed = before != *self.value;
         if r.hovered || r.held {
             ui.ctx.cursor = Cursor::Grab;
         }
-
-        let target = to_x(*self.value) + over;
-        // Tight under the finger, loose while catching up after a press elsewhere.
-        let gap = (d.pos.value - target).abs() / lifted.x;
-        let follow = if r.held && self.step.is_none() {
-            Tuning::new(0.085 + 0.16 * smoothstep(0.4, 1.6, gap), 0.92)
-        } else {
-            Tuning::new(0.30, 0.82)
-        };
-        let f = d.step(ui.ctx, target, follow, r.held, rest, lifted);
-        store_thumb(ui.ctx, r.id, d);
-        let px = ox + d.pos.value;
+        let hover = ui.ctx.animate_bool(id.with("hover"), r.hovered && !r.held, Tuning::SNAP);
+        let target = to_x(*self.value);
+        let follow = if r.held { Tuning::new(0.085, 1.0) } else { Tuning::new(0.24, 1.0) };
+        let mut f = d.step(ui.ctx, target, follow, r.held, rest, lifted);
+        store_thumb(ui.ctx, id, d);
+        if !ui.ctx.theme.reduce_motion {
+            f.size = f.size * (1.0 + 0.06 * hover);
+        }
+        let px = ox + d.pos.value.clamp(inset, w - inset);
 
         let cy = r.rect.center().y;
         let accent = self.tint.unwrap_or(ui.ctx.theme.accent);
@@ -143,6 +188,8 @@ impl Widget for Slider<'_> {
         let knob = self.knob.unwrap_or(ui.surface.thumb_color());
         let track = Rect::from_center_size(r.rect.center(), vec2(w, track_h));
         let thumb = thumb_rect(ui.ctx, vec2(px, cy), &f);
+        ui.ctx.restrict_hit(id, Rect::from_center_size(thumb.center(), hit));
+        let knob = knob.lerp(accent, 0.18 * hover);
         let glass = thumb_glass(ui.ctx, thumb, &f, knob, k);
         let step = self.step;
         let mut p = ui.painter();

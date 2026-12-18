@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 repository.workspace = true
 documentation = "https://docs.rs/rust-glass"
 readme = "../../README.md"
@@ -13,10 +14,13 @@ categories = ["gui", "graphics"]
 
 [dependencies]
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl"] }
-winit = "0.30.13"
+# Windows UIA and macOS adapters are native. Avoid the optional Unix D-Bus
+# graph and the separate ab_glyph title renderer. See FORK.md for upgrade checks.
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 accesskit = "0.25.2"
-accesskit_winit = "0.34.2"
-cosmic-text = "0.19"
+accesskit_winit = { version = "0.34.3", default-features = false, features = ["rwh_06"] }
+# Upstream fontdb 0.24 migration, pending the next cosmic-text release.
+cosmic-text = { git = "https://github.com/pop-os/cosmic-text", rev = "f9a7e68750a19b0128723791143f7851954b8fa8" }
 zeno = "0.3.3"
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "1"

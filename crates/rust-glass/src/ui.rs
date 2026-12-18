@@ -129,8 +129,13 @@ impl<'a> Ui<'a> {
     /// Returns a new id for the next widget, derived from its position in this
     /// layout.
     pub fn next_id(&mut self) -> Id {
+        let id = self.peek_id();
         self.auto += 1;
-        self.id.with(self.auto)
+        id
+    }
+
+    pub(crate) fn peek_id(&self) -> Id {
+        self.id.with(self.auto + 1)
     }
     /// Derives an id from this `Ui`'s id and `source`.
     pub fn make_id(&self, source: impl Hash) -> Id {

@@ -296,6 +296,7 @@ pub struct Context {
     z_top: u64,
     hits: Vec<Hit>,
     prev_hits: Vec<Hit>,
+    motion_regions: Vec<Rect>,
     pub(crate) hovered: Option<Id>,
     scroll_target: [Option<Id>; 2],
     pub(crate) active: Option<Id>,
@@ -381,6 +382,7 @@ impl Context {
             z_top: 0,
             hits: Vec::new(),
             prev_hits: Vec::new(),
+            motion_regions: Vec::new(),
             hovered: None,
             scroll_target: [None; 2],
             active: None,
@@ -440,58 +442,26 @@ impl Context {
 
         std::mem::swap(&mut self.hits, &mut self.prev_hits);
         self.hits.clear();
-        self.hovered = None;
-        self.scroll_target = [None; 2];
-        if let Some(p) = self.input.pointer {
-            let key = |h: &Hit, i: usize| {
-                let l = &self.layers[h.layer];
-                (l.order, l.z, i)
-            };
-            type Best = Option<((Order, u64, usize), Hit)>;
-            let mut best: Best = None;
-            let mut best_scroll: [Best; 2] = [None; 2];
-            for (i, h) in self.prev_hits.iter().enumerate() {
-                if !h.rect.contains(p) {
-                    continue;
-                }
-                let k = key(h, i);
-                if h.scroll == 0 {
-                    if best.as_ref().is_none_or(|b| k > b.0) {
-                        best = Some((k, *h));
-                    }
-                    continue;
-                }
-                for (axis, slot) in best_scroll.iter_mut().enumerate() {
-                    if h.scroll & (1 << axis) != 0 && slot.as_ref().is_none_or(|b| k > b.0) {
-                        *slot = Some((k, *h));
-                    }
-                }
-            }
-            // A scroll area below an opaque layer does not scroll.
-            let top = best.map(|(k, _)| (k.0, k.1));
-            for (axis, s) in best_scroll.iter().enumerate() {
-                if let Some((ks, s)) = s
-                    && top.is_none_or(|t| (ks.0, ks.1) >= t)
-                {
-                    self.scroll_target[axis] = Some(s.id);
-                }
-            }
-            if let Some((_, h)) = best {
-                self.hovered = Some(h.id);
-                if self.input.pressed {
-                    if h.sense != Sense::Hover {
-                        self.active = Some(h.id);
-                    }
-                    // Raise the clicked window.
-                    self.z_top += 1;
-                    let z = self.z_top;
-                    self.layers[h.layer].z = z;
-                }
-            }
-        }
+        self.motion_regions.clear();
+        let (hovered, scroll) =
+            self.input.pointer.map_or((None, [None; 2]), |p| self.hit_test(&self.prev_hits, p));
+        self.hovered = hovered.map(|h| h.id);
+        // A wheel tick or press can be followed by another move before redraw.
+        self.scroll_target = match self.input.scroll_position {
+            Some(p) if Some(p) != self.input.pointer => self.hit_test(&self.prev_hits, p).1,
+            _ => scroll,
+        };
         if self.input.pressed {
+            let pressed = self.hit_test(&self.prev_hits, self.input.press_origin).0;
+            if let Some(h) = pressed {
+                if h.sense != Sense::Hover {
+                    self.active = Some(h.id);
+                }
+                self.z_top += 1;
+                self.layers[h.layer].z = self.z_top;
+            }
             self.focus_by_key = false;
-            if self.hovered != self.focus {
+            if pressed.map(|h| h.id) != self.focus {
                 self.focus = None;
             }
         }
@@ -671,6 +641,75 @@ impl Context {
     /// Adds to the movement that briefly turns the highlights while scrolling.
     pub fn add_scroll_energy(&mut self, v: f32) {
         self.scroll_energy = (self.scroll_energy + v).clamp(-1.0, 1.0);
+    }
+
+    // Share clipping, stacking, and scroll routing with the native idle path.
+    fn hit_test(&self, hits: &[Hit], p: Vec2) -> (Option<Hit>, [Option<Id>; 2]) {
+        let mut scroll = [None; 2];
+        let key = |h: &Hit, i: usize| {
+            let l = &self.layers[h.layer];
+            (l.order, l.z, i)
+        };
+        type Best = Option<((Order, u64, usize), Hit)>;
+        let mut best: Best = None;
+        let mut best_scroll: [Best; 2] = [None; 2];
+        for (i, h) in hits.iter().enumerate() {
+            if !h.rect.contains(p) {
+                continue;
+            }
+            let k = key(h, i);
+            if h.scroll == 0 {
+                if best.as_ref().is_none_or(|b| k > b.0) {
+                    best = Some((k, *h));
+                }
+                continue;
+            }
+            for (axis, slot) in best_scroll.iter_mut().enumerate() {
+                if h.scroll & (1 << axis) != 0 && slot.as_ref().is_none_or(|b| k > b.0) {
+                    *slot = Some((k, *h));
+                }
+            }
+        }
+        // A scroll area below an opaque layer does not scroll.
+        let top = best.map(|(k, _)| (k.0, k.1));
+        for (axis, s) in best_scroll.iter().enumerate() {
+            if let Some((ks, s)) = s
+                && top.is_none_or(|t| (ks.0, ks.1) >= t)
+            {
+                scroll[axis] = Some(s.id);
+            }
+        }
+        (best.map(|(_, h)| h), scroll)
+    }
+
+    /// Register a visible region that needs every pointer position, such as
+    /// a chart with a crosshair. Call each frame, intersecting with the clip.
+    /// Ordinary controls and captured drags need no registration.
+    pub fn track_pointer(&mut self, rect: Rect) {
+        if self.hidden == 0 && rect.is_positive() {
+            self.motion_regions.push(rect);
+        }
+    }
+
+    /// Only called between frames with no pending input. Keep the exact position
+    /// for the next press or scroll without waking the renderer for passive motion.
+    pub(crate) fn absorb_pointer_move(&mut self, p: Vec2) -> bool {
+        let Some(old) = self.input.pointer else { return false };
+        if self.input.down || self.active.is_some() || self.drag.is_some() || self.input.pending() {
+            return false;
+        }
+        if old == p {
+            return true;
+        }
+        if self.motion_regions.iter().any(|r| r.contains(old) || r.contains(p)) {
+            return false;
+        }
+        let top = self.hit_test(&self.hits, p).0.map(|h| h.id);
+        if top != self.hovered {
+            return false;
+        }
+        self.input.pointer = Some(p);
+        true
     }
 
     // ----- memory -----
@@ -858,6 +897,17 @@ impl Context {
             changed: false,
             delta: if held { self.input.delta } else { Vec2::ZERO },
             pointer: self.input.pointer,
+        }
+    }
+
+    /// Restrict the most recent interaction to its painted handle. Responses
+    /// and accessibility keep the full control bounds.
+    pub(crate) fn restrict_hit(&mut self, id: Id, handle: Rect) {
+        if self.hidden == 0
+            && let Some(hit) = self.hits.last_mut()
+            && hit.id == id
+        {
+            hit.rect = hit.rect.intersect(handle);
         }
     }
 
@@ -1339,6 +1389,39 @@ mod tests {
         ctx.begin_frame(vec2(200.0, 200.0), 1.0, t, ev);
         f(ctx);
         ctx.end_frame();
+    }
+
+    #[test]
+    fn passive_moves_respect_clipping_layers_and_live_regions() {
+        let mut c = Context::new();
+        let paint = |c: &mut Context| {
+            let layer = c.layer(Id::new("base"), Order::Content);
+            let popup = c.layer(Id::new("popover"), Order::Popup);
+            c.interact(Id::new("popup"), rect(50., 0., 50., 50.), Rect::EVERYTHING, popup, Sense::Click);
+            c.interact(
+                Id::new("button"),
+                rect(0., 0., 100., 100.),
+                rect(0., 0., 90., 90.),
+                layer,
+                Sense::Click,
+            );
+            c.track_pointer(rect(1., 60., 40., 20.));
+        };
+        frame(&mut c, &[], paint);
+        frame(&mut c, &[Event::PointerMoved(vec2(10., 10.))], paint);
+        assert!(c.absorb_pointer_move(vec2(20., 20.)));
+        assert_eq!(c.input.pointer, Some(vec2(20., 20.)));
+        assert!(!c.absorb_pointer_move(vec2(60., 30.)));
+        assert!(!c.absorb_pointer_move(vec2(10., 70.)));
+        assert!(!c.absorb_pointer_move(vec2(95., 80.)));
+        frame(&mut c, &[Event::PointerDown], paint);
+        assert_eq!(c.input.press_origin, vec2(20., 20.));
+        assert!(!c.absorb_pointer_move(vec2(21., 20.)));
+        frame(&mut c, &[Event::PointerUp, Event::PointerLeft], paint);
+        assert!(!c.absorb_pointer_move(vec2(190., 190.)));
+        frame(&mut c, &[Event::PointerMoved(vec2(190., 190.))], paint);
+        assert!(c.absorb_pointer_move(vec2(180., 190.)));
+        assert!(!c.absorb_pointer_move(vec2(10., 10.)));
     }
 
     #[test]

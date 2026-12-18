@@ -1,12 +1,12 @@
-# Tests pushes to dev. Nothing is published from here.
-name: Dev
+name: Check
 
 on:
   push:
-    branches: [dev]
+    branches: [main, dev]
+  pull_request:
 
 concurrency:
-  group: dev
+  group: check-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -25,7 +25,9 @@ jobs:
       - run: cargo doc -p rust-glass --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo package -p rust-glass --locked
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit --deny unmaintained
+      - run: cargo build --release --locked -p showcase --bin showcase
 
   # Tests and headless renders on the other desktop platforms. Linux renders
   # through lavapipe, the software Vulkan driver of Mesa. The pictures are
@@ -54,7 +56,7 @@ jobs:
       # than 15 percent slower or does more work. The macOS runner draws on
       # its GPU; lavapipe on Linux is too slow to time every page four times.
       - name: Frame budget
-        if: runner.os == 'macOS' && github.event.before != '0000000000000000000000000000000000000000'
+        if: runner.os == 'macOS' && github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
         shell: bash
         env:
           BEFORE: ${{ github.event.before }}
